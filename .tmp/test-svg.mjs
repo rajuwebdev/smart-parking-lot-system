@@ -1,0 +1,15 @@
+import puppeteer from 'puppeteer-core';
+import fs from 'node:fs';
+let svg = fs.readFileSync('.tmp/test-nofont.svg', 'utf8');
+svg = svg.replace(/^<\?xml[^>]*>\s*/,'').replace(/^<!DOCTYPE[^>]*>\s*/,'');
+const html = `<!doctype html><html><head><meta charset="utf-8"><style>@page{size:A4 landscape;margin:10mm}body{margin:0}.fig svg{width:100%;height:auto;display:block}</style></head><body><div class="fig">${svg}</div></body></html>`;
+const browser = await puppeteer.launch({ executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true, args: ['--no-sandbox'] });
+const page = await browser.newPage();
+await page.setContent(html, { waitUntil: 'load' });
+await page.pdf({ path: '.tmp/test-svg.pdf', preferCSSPageSize: true, printBackground: true });
+await browser.close();
+const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+const doc = await getDocument({ data: new Uint8Array(fs.readFileSync('.tmp/test-svg.pdf')), useSystemFonts: true }).promise;
+const p = await doc.getPage(1); const tc = await p.getTextContent();
+const txt = tc.items.map(x=>x.str).join(' ');
+console.log('pages', doc.numPages, 'textlen', txt.length, txt.slice(0,300));

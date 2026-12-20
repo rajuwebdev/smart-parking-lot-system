@@ -1,0 +1,2528 @@
+openapi: 3.1.0
+info:
+  title: Smart Parking Lot System API
+  version: 1.0.0
+  summary: REST API for vehicle entry, allocation, reservations, fee quoting, payments, exits and facility operations.
+  description: |
+    Contract of record for the Smart Parking Lot System (SPLS) Phase 2 backend.
+    Conventions: JSON UTF-8, camelCase, UTC timestamps (ISO 8601 with `Z`), integer minor units for money
+    (`amountMinor`, `taxableMinor`, `taxMinor`, `totalMinor`) plus ISO-4217 currency. Errors use RFC 9457
+    Problem Details (`application/problem+json`) with a stable `code`, `traceId`, and optional `meta`.
+
+    Mutating request endpoints (`POST /entries`, `/payments`, `/exits`, `/reservations`) require an
+    `Idempotency-Key` header. Replaying the same key with the same canonical body returns the stored
+    response with `Idempotent-Replayed: true`; reusing a key with a different body returns
+    `422 IDEMPOTENCY_MISMATCH`; overlapping execution returns `409 IDEMPOTENCY_IN_PROGRESS`.
+  contact:
+    name: Smart Parking Lot System maintainers
+    url: https://github.com/rajuwebdev/smart-parking-lot-system
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: https://api.smartparking.example/v1
+    description: Production (illustrative host)
+  - url: http://localhost:3000/v1
+    description: Local Docker Compose development
+tags:
+  - name: Entry and Exit
+    description: Vehicle entry, tickets, exit confirmation and gate-facing operations.
+  - name: Fees and Payments
+    description: Fee quotes, payments, receipts, lost-ticket handling and PSP webhooks.
+  - name: Reservations
+    description: Time-bounded slot holds.
+  - name: Occupancy
+    description: Live occupancy read model for operators.
+  - name: Administration
+    description: Tariffs, slot status, gate commands and reports for staff.
+security:
+  - bearerAuth: []
+paths:
+  /entries:
+    post:
+      tags: [Entry and Exit]
+      operationId: registerEntry
+      summary: Register vehicle entry, allocate a slot and issue a ticket
+      description: |
+        Inside one transaction: validate the entry gate, upsert the vehicle, reject vehicles with an open session,
+        take the reservation fast path when `reservationCode` is supplied, otherwise rank compatible `AVAILABLE`
+        slots and lock the best candidate with `FOR UPDATE SKIP LOCKED` (up to 3 attempts). The winning slot becomes
+        `OCCUPIED`, a session is created with an immutable tariff snapshot, and `EntryConfirmed` is appended to the
+        outbox. `201` is returned only after commit; the barrier opens asynchronously via the outbox relay.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EntryRequest'
+            examples:
+              electricCar:
+                summary: Electric car drive-in
+                value:
+                  plateNumber: KA 01 AB 1234
+                  gateCode: ENTRY-1
+                  vehicleType: CAR
+                  powerType: EV
+                  reservationCode: null
+              reserved:
+                summary: Reservation holder
+                value:
+                  plateNumber: KA01AB1234
+                  gateCode: ENTRY-1
+                  reservationCode: RSV-7K3M9Q2X4T6Z
+      responses:
+        '201':
+          description: Entry confirmed, slot occupied, session active.
+          headers:
+            Location:
+              description: URL of the created ticket resource.
+              schema:
+                type: string
+                example: /v1/tickets/TKT7F3K9Q2M4XZ
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntryResponse'
+              examples:
+                created:
+                  summary: 201 Created
+                  value:
+                    sessionId: 01933b7e-6a2f-7c3d-9b41-5f0e2d8c7a10
+                    ticketCode: TKT7F3K9Q2M4XZ
+                    status: ACTIVE
+                    vehicle: { plateNumber: KA01AB1234, vehicleType: CAR, powerType: EV }
+                    slot:
+                      slotId: 01933b7d-0c11-7a02-8e13-4b5c6d7e8f90
+                      slotCode: EV-01-07
+                      slotType: EV
+                      floor: Level 1
+                      zoneCode: EV-A
+                    entryGateCode: ENTRY-1
+                    entryAt: '2026-12-20T04:30:00Z'
+                    tariff: { tariffId: 01932f10-1111-7aaa-8bbb-ccccddddeeee, name: STD-2026 }
+                    currency: INR
+                    links:
+                      self: /v1/tickets/TKT7F3K9Q2M4XZ
+                      quote: /v1/tickets/TKT7F3K9Q2M4XZ/quote
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            Business conflict: `NO_VACANCY`, `SLOT_CONTENTION` (Retry-After 1), `VEHICLE_ALREADY_INSIDE`,
+            `SLOT_UNAVAILABLE` (reserved slot blocked), `IDEMPOTENCY_IN_PROGRESS` (Retry-After 1),
+            `GATE_KIND_MISMATCH`-family conflicts as applicable.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                noVacancy:
+                  $ref: '#/components/examples/NoVacancyProblem'
+                slotContention:
+                  summary: All lock attempts raced
+                  value:
+                    type: https://errors.smartparking.example/slot-contention
+                    title: Slot contention, retry
+                    status: 409
+                    code: SLOT_CONTENTION
+                    detail: Three candidate slots were locked by concurrent entries. Retry with the same Idempotency-Key.
+                    instance: /v1/entries
+                    traceId: 7c2e9b1a-3d4f-4a5b-8c6d-9e0f1a2b3c4d
+                    meta: { attempts: 3 }
+        '410':
+          description: Reservation hold expired (`HOLD_EXPIRED`). Retry without `reservationCode` as a drive-in.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              example:
+                type: https://errors.smartparking.example/hold-expired
+                title: Reservation hold expired
+                status: 410
+                code: HOLD_EXPIRED
+                detail: Reservation RSV-7K3M9Q2X4T6Z expired at 2026-12-20T04:15:00Z.
+                instance: /v1/entries
+                traceId: 5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /tickets/{ticketCode}:
+    get:
+      tags: [Entry and Exit]
+      operationId: getTicket
+      summary: Get ticket and session status
+      parameters:
+        - $ref: '#/components/parameters/TicketCode'
+      responses:
+        '200':
+          description: Ticket/session state including slot, timings, tariff snapshot metadata and payment summary.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+              examples:
+                paidPendingExit:
+                  $ref: '#/components/examples/TicketPaid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /tickets/{ticketCode}/quote:
+    get:
+      tags: [Fees and Payments]
+      operationId: getQuote
+      summary: Quote the parking fee for a ticket
+      description: |
+        Computes the fee using the session's immutable tariff snapshot. For `ACTIVE` sessions, `at` defaults to `now`.
+        For `PAYMENT_PENDING`/`CLOSED` sessions the stored `exit_at` and captured amount are used. The result is a pure
+        function of `(entryAt, exitAt, lostTicket, snapshot, slotType)`; `quoteHash` covers only the priced outcome.
+      parameters:
+        - $ref: '#/components/parameters/TicketCode'
+        - name: at
+          in: query
+          required: false
+          description: Instant to price the stay at (defaults to now; must be >= entryAt and not in the future).
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Deterministic fee quote in integer minor units.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeeQuote'
+              examples:
+                car70min:
+                  $ref: '#/components/examples/QuoteCar70'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Session already closed (`SESSION_CLOSED`) or in exception (`SESSION_EXCEPTION`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+  /tickets/{ticketCode}/lost-ticket:
+    post:
+      tags: [Fees and Payments]
+      operationId: markLostTicket
+      summary: Mark a session as lost-ticket and return the flat-fee quote
+      description: |
+        Attendant-only, audited. Allowed only while the session is `ACTIVE` and unpaid. Sets `lost_ticket = true`; the
+        flat lost-ticket charge (fee + penalty, taxable 70000, GST 18%, total 82600) replaces time-based pricing.
+        Returns a replacement-ticket print descriptor with the same `ticketCode`.
+      parameters:
+        - $ref: '#/components/parameters/TicketCode'
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LostTicketRequest'
+            example:
+              plateNumber: KA01AB1234
+              reason: Driver lost printed QR ticket; plate verified at exit lane by attendant.
+      responses:
+        '200':
+          description: Lost-ticket quote and replacement ticket descriptor.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LostTicketQuote'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Payment already captured (`PAYMENT_ALREADY_CAPTURED`) or session not active.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: Validation error, `PLATE_MISMATCH`, or `REASON_REQUIRED`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ValidationProblem'
+  /payments:
+    post:
+      tags: [Fees and Payments]
+      operationId: createPayment
+      summary: Pay for a parking session
+      description: |
+        Loads the session, recomputes the quote at `now` (or uses the stored cut-off for an already-paid session), and
+        compares `amountMinor`/`quoteHash` with the fresh quote (`409 QUOTE_CHANGED` on mismatch, with the fresh quote in
+        `meta.quote`). A `PENDING` payment row is committed, the PSP is charged outside any database lock using the
+        payment's idempotency key, and a short capture transaction atomically records `CAPTURED`, receipt, session
+        `PAYMENT_PENDING` with `exitAt`/`amountMinor`, outbox `PaymentCaptured`, and the idempotent response.
+
+        Synchronous methods return `201 Created` with `status: CAPTURED`. Asynchronous methods return `202 Accepted`
+        with `status: PENDING`; the session stays `ACTIVE` until the PSP webhook completes capture. `CASH` is accepted
+        only from attendants.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentRequest'
+            examples:
+              upiSync:
+                summary: UPI (synchronous capture)
+                value:
+                  ticketCode: TKT7F3K9Q2M4XZ
+                  method: UPI
+                  currency: INR
+                  amountMinor: 9440
+                  quoteHash: c4f1e8d2a7b90e3f5d6c7b8a9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f
+              netbankingAsync:
+                summary: Net banking (asynchronous)
+                value:
+                  ticketCode: TKT7F3K9Q2M4XZ
+                  method: NETBANKING
+                  currency: INR
+                  amountMinor: 9440
+                  quoteHash: c4f1e8d2a7b90e3f5d6c7b8a9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f
+      responses:
+        '201':
+          description: Payment captured synchronously; session is `PAYMENT_PENDING` with billing cut-off `exitAt`.
+          headers:
+            Location:
+              description: URL of the payment resource.
+              schema:
+                type: string
+                example: /v1/payments/01933b80-3d4e-7f50-8a61-9b0c1d2e3f40
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentResponse'
+              examples:
+                captured:
+                  $ref: '#/components/examples/PaymentCaptured'
+        '202':
+          description: Asynchronous method accepted; payment is `PENDING` and the session remains `ACTIVE`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentResponse'
+              example:
+                paymentId: 01933b81-5e6f-7a80-9b12-3c4d5e6f7a80
+                status: PENDING
+                amountMinor: 9440
+                currency: INR
+                method: NETBANKING
+                session: { ticketCode: TKT7F3K9Q2M4XZ, status: ACTIVE }
+                links:
+                  payment: /v1/payments/01933b81-5e6f-7a80-9b12-3c4d5e6f7a80
+                  authorizationUrl: https://psp.example/pay/abc123
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          description: Payment declined by the PSP (`PAYMENT_DECLINED`). Session remains `ACTIVE`, slot `OCCUPIED`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              example:
+                type: https://errors.smartparking.example/payment-declined
+                title: Payment declined
+                status: 402
+                code: PAYMENT_DECLINED
+                detail: The PSP declined the charge (insufficient funds). The session remains ACTIVE.
+                instance: /v1/payments
+                traceId: b1c2d3e4-f5a6-4b7c-8d9e-0f1a2b3c4d5e
+                meta: { paymentId: 01933b82-6f70-7b81-8c23-4d5e6f7a8b90, pspReason: insufficient_funds, retryable: true }
+        '409':
+          description: |
+            State conflict: `QUOTE_CHANGED` (fresh quote in `meta.quote`), `PAYMENT_PENDING` (async attempt already
+            pending), `SESSION_ALREADY_CLOSED`, `SESSION_EXCEPTION`, or `IDEMPOTENCY_IN_PROGRESS`.
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                quoteChanged:
+                  summary: Stale quote
+                  value:
+                    type: https://errors.smartparking.example/quote-changed
+                    title: Quote changed
+                    status: 409
+                    code: QUOTE_CHANGED
+                    detail: The fee changed since the quote was issued. Use the fresh quote in meta.quote.
+                    instance: /v1/payments
+                    traceId: 4a5b6c7d-8e9f-4a1b-9c2d-3e4f5a6b7c8d
+                    meta:
+                      quote:
+                        taxableMinor: 12000
+                        taxMinor: 2160
+                        totalMinor: 14160
+                        currency: INR
+                        quoteHash: 1f2e3d4c5b6a79880a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '504':
+          description: PSP timed out (`PSP_TIMEOUT`); the attempt may still settle and can be retried safely.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /payments/{paymentId}:
+    get:
+      tags: [Fees and Payments]
+      operationId: getPayment
+      summary: Get payment status and receipt reference
+      parameters:
+        - $ref: '#/components/parameters/PaymentId'
+      responses:
+        '200':
+          description: Payment resource.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /payments/{paymentId}/receipt:
+    get:
+      tags: [Fees and Payments]
+      operationId: getReceipt
+      summary: Get the receipt as JSON or PDF
+      parameters:
+        - $ref: '#/components/parameters/PaymentId'
+        - name: format
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [json, pdf]
+            default: json
+      responses:
+        '200':
+          description: Receipt document (JSON) or rendered PDF.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Receipt'
+              example:
+                receiptNumber: RCPT/2026-27/000123
+                paymentId: 01933b80-3d4e-7f50-8a61-9b0c1d2e3f40
+                ticketCode: TKT7F3K9Q2M4XZ
+                issuedAt: '2026-12-20T05:41:07Z'
+                currency: INR
+                taxableMinor: 8000
+                taxMinor: 1440
+                cgstMinor: 720
+                sgstMinor: 720
+                totalMinor: 9440
+                taxRateBps: 1800
+                method: UPI
+                pspReferenceMasked: '••••4821'
+                lines:
+                  - kind: TIME_BLOCK
+                    day: '2026-12-20'
+                    label: CAR · WEEKEND · 10:00–11:10 · 60-min blocks × 2 @ ₹40.00
+                    quantity: 2
+                    unitMinor: 4000
+                    amountMinor: 8000
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Payment exists but is not `CAPTURED` (`PAYMENT_NOT_CAPTURED`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /exits:
+    post:
+      tags: [Entry and Exit]
+      operationId: confirmExit
+      summary: Confirm vehicle exit, close the session and release the slot
+      description: |
+        Locks the slot then the session in canonical order. Requires `PAYMENT_PENDING` with a `CAPTURED` payment;
+        otherwise returns `409 PAYMENT_REQUIRED` (current quote in `meta.quote`), `409 PAYMENT_PENDING` (async payment
+        not yet confirmed), or `409 SESSION_ALREADY_CLOSED` for a different request against a closed session. On
+        success sets the session `CLOSED`, releases the slot to `AVAILABLE` (clearing `current_session_id`, incrementing
+        `version`), appends `ExitConfirmed` to the outbox, completes the idempotency record, and commits. The exit
+        barrier opens asynchronously via the outbox relay.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExitRequest'
+            example:
+              ticketCode: TKT7F3K9Q2M4XZ
+              exitGateCode: EXIT-2
+      responses:
+        '200':
+          description: Exit confirmed; session closed and slot available.
+          headers:
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExitResponse'
+              examples:
+                closed:
+                  $ref: '#/components/examples/ExitClosed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            `PAYMENT_REQUIRED` (fresh quote in `meta.quote`), `PAYMENT_PENDING` (Retry-After 2),
+            `SESSION_ALREADY_CLOSED`, `SESSION_EXCEPTION`, or `IDEMPOTENCY_IN_PROGRESS` (Retry-After 1).
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                paymentRequired:
+                  $ref: '#/components/examples/PaymentRequiredProblem'
+                paymentPending:
+                  summary: Async payment still pending
+                  value:
+                    type: https://errors.smartparking.example/payment-pending
+                    title: Payment is still pending
+                    status: 409
+                    code: PAYMENT_PENDING
+                    detail: Payment 01933b81-5e6f-7a80-9b12-3c4d5e6f7a80 has not been confirmed by the PSP yet.
+                    instance: /v1/exits
+                    traceId: d3e4f5a6-b7c8-4d9e-8f0a-2b3c4d5e6f7a
+                    meta: { paymentId: 01933b81-5e6f-7a80-9b12-3c4d5e6f7a80, status: PENDING }
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /webhooks/payments/{provider}:
+    post:
+      tags: [Fees and Payments]
+      operationId: receivePaymentWebhook
+      summary: PSP webhook for asynchronous payment outcomes
+      security: []
+      description: |
+        Does not use bearer auth. Verifies the HMAC-SHA256 signature `X-PSP-Signature` over `${timestamp}.${rawBody}`
+        using the provider secret, rejects timestamps outside tolerance (−5 min/+60 s), dedupes by provider event ID,
+        then runs the capture transaction for `payment.captured` (payment `CAPTURED`, session `PAYMENT_PENDING` with
+        cut-off, receipt, outbox) or marks `FAILED` for `payment.failed`. Duplicate events return `200` with the
+        original outcome.
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [razorpay, cash]
+        - name: X-PSP-Signature
+          in: header
+          required: true
+          schema:
+            type: string
+          description: 'Comma-separated signature header: `t=<unix>,v1=<hex hmac>`'
+        - name: X-PSP-Timestamp
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentWebhookEvent'
+            example:
+              id: evt_20261220_9f8e7d6c
+              type: payment.captured
+              createdAt: '2026-12-20T05:41:08Z'
+              data:
+                paymentId: 01933b81-5e6f-7a80-9b12-3c4d5e6f7a80
+                pspReference: pay_Q9x8Y7z6W5v4
+                amountMinor: 9440
+                currency: INR
+                method: NETBANKING
+                status: CAPTURED
+      responses:
+        '200':
+          description: Event accepted (or duplicate acknowledged).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookAck'
+              example: { received: true, eventId: evt_20261220_9f8e7d6c, outcome: CAPTURED }
+        '401':
+          description: Invalid signature or stale timestamp (`INVALID_WEBHOOK_SIGNATURE`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Payment not found (`PAYMENT_NOT_FOUND`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /reservations:
+    post:
+      tags: [Reservations]
+      operationId: createReservation
+      summary: Create a time-bounded slot hold
+      description: |
+        Creates a `HELD` reservation for `[startsAt, expiresAt)` on a compatible slot. If `slotId` is omitted, the
+        allocation policy picks the best slot that has no overlapping `HELD`/`CONFIRMED` reservation. Overlaps are
+        rejected by the GiST exclusion constraint (`409 SLOT_UNAVAILABLE`; one re-selection attempt when no explicit
+        slot was requested).
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReservationRequest'
+            example:
+              plateNumber: KA01AB1234
+              slotType: EV
+              slotId: null
+              startsAt: '2026-12-21T04:00:00Z'
+              holdMinutes: 15
+      responses:
+        '201':
+          description: Reservation created in `HELD` state.
+          headers:
+            Location:
+              description: URL of the reservation resource.
+              schema:
+                type: string
+                example: /v1/reservations/01933c10-7a8b-7c9d-8e0f-1a2b3c4d5e6f
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+              examples:
+                created:
+                  $ref: '#/components/examples/ReservationCreated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Slot unavailable due to overlap or explicit request (`SLOT_UNAVAILABLE`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: Validation error, `INVALID_TIME_RANGE`, `NO_COMPATIBLE_SLOT`, or `INVALID_SLOT_REQUEST`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ValidationProblem'
+  /reservations/{reservationId}:
+    get:
+      tags: [Reservations]
+      operationId: getReservation
+      summary: Get a reservation
+      parameters:
+        - $ref: '#/components/parameters/ReservationId'
+      responses:
+        '200':
+          description: Reservation resource.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /reservations/{reservationId}/cancel:
+    post:
+      tags: [Reservations]
+      operationId: cancelReservation
+      summary: Cancel a reservation hold
+      parameters:
+        - $ref: '#/components/parameters/ReservationId'
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason:
+                  type: string
+                  maxLength: 500
+            example: { reason: Plans changed }
+      responses:
+        '200':
+          description: Reservation cancelled (`CANCELLED`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Reservation is not cancellable (`RESERVATION_NOT_ACTIVE`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /occupancy:
+    get:
+      tags: [Occupancy]
+      operationId: getOccupancy
+      summary: Live occupancy by lot, floor, zone and slot type
+      description: Reads the eventually consistent occupancy projection (freshness target ≤ 5 s). Never used for allocation.
+      parameters:
+        - name: lotId
+          in: query
+          required: false
+          description: Restrict to a lot. Staff tokens with lot scope are implicitly filtered.
+          schema:
+            type: string
+            format: uuid
+        - name: floorId
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: zoneId
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Occupancy counts and percentages.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OccupancyResponse'
+              examples:
+                lot:
+                  $ref: '#/components/examples/Occupancy'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /admin/tariffs:
+    get:
+      tags: [Administration]
+      operationId: listTariffs
+      summary: List tariff versions for a lot
+      parameters:
+        - name: lotId
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/TariffStatus'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Paginated list of tariffs.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TariffList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Administration]
+      operationId: createTariff
+      summary: Create a draft tariff with pricing rules
+      description: |
+        Validates rule coverage, non-overlap, positive prices, block sizes, cap/surcharge consistency per slot type,
+        tax rate 0–10000 bps, grace 0–120 minutes, and minimum charge. Created tariffs start in `DRAFT` and never
+        affect existing sessions.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TariffRequest'
+            example:
+              lotId: 01932f00-aaaa-7bbb-8ccc-ddddeeeeffff
+              name: STD-2027
+              currency: INR
+              taxRateBps: 1800
+              graceMinutes: 15
+              minChargeMinor: 2000
+              rules:
+                - { slotType: CAR, dayType: ALL, startMinute: 0, endMinute: 1440, blockMinutes: 60, pricePerBlockMinor: 4000, dailyCapMinor: 40000, surchargeMinor: 0 }
+                - { slotType: EV, dayType: ALL, startMinute: 0, endMinute: 1440, blockMinutes: 60, pricePerBlockMinor: 5000, dailyCapMinor: 50000, surchargeMinor: 2000 }
+                - { slotType: MOTORCYCLE, dayType: ALL, startMinute: 0, endMinute: 1440, blockMinutes: 60, pricePerBlockMinor: 2000, dailyCapMinor: 20000, surchargeMinor: 0 }
+                - { slotType: LARGE, dayType: ALL, startMinute: 0, endMinute: 1440, blockMinutes: 60, pricePerBlockMinor: 6000, dailyCapMinor: 60000, surchargeMinor: 0 }
+      responses:
+        '201':
+          description: Draft tariff created.
+          headers:
+            Location:
+              description: URL of the created tariff.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tariff'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: Validation failure (`TARIFF_INVALID` or `VALIDATION_ERROR`) with JSON Pointer errors.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ValidationProblem'
+  /admin/tariffs/{tariffId}:
+    get:
+      tags: [Administration]
+      operationId: getTariff
+      summary: Get a tariff version with its rules
+      parameters:
+        - $ref: '#/components/parameters/TariffId'
+      responses:
+        '200':
+          description: Tariff resource.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tariff'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /admin/tariffs/{tariffId}/activate:
+    post:
+      tags: [Administration]
+      operationId: activateTariff
+      summary: Validate and activate a draft tariff, retiring the previous active tariff
+      description: |
+        In one transaction: validates the draft, retires the currently active tariff for the lot with
+        `effectiveTo = now`, and activates this one with `effectiveFrom = now`. Active tariffs are immutable. In-flight
+        sessions keep the snapshot captured at their entry.
+      parameters:
+        - $ref: '#/components/parameters/TariffId'
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+      responses:
+        '200':
+          description: Tariff activated (`ACTIVE`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tariff'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Tariff is not a draft (`TARIFF_NOT_DRAFT`) or concurrent state conflict (`TARIFF_STATE_CONFLICT`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: Activation validation failed (`TARIFF_INVALID`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ValidationProblem'
+  /admin/tariffs/{tariffId}/retire:
+    post:
+      tags: [Administration]
+      operationId: retireTariff
+      summary: Retire an active tariff
+      parameters:
+        - $ref: '#/components/parameters/TariffId'
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                force:
+                  type: boolean
+                  default: false
+                  description: Required when retiring the only active tariff (ADMIN only).
+      responses:
+        '200':
+          description: Tariff retired (`RETIRED`, `effectiveTo = now`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tariff'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Not active (`TARIFF_NOT_ACTIVE`) or only active tariff without force (`NO_OTHER_ACTIVE_TARIFF`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /admin/slots/{slotId}/status:
+    patch:
+      tags: [Administration]
+      operationId: updateSlotStatus
+      summary: Block, mark out of service, or restore a slot
+      description: |
+        Allowed transitions: `AVAILABLE → BLOCKED`, `AVAILABLE → OUT_OF_SERVICE`, `BLOCKED → OUT_OF_SERVICE`,
+        `BLOCKED/OUT_OF_SERVICE → AVAILABLE`. Occupied slots cannot be changed (`409 SLOT_OCCUPIED`). Lock order: slot row.
+      parameters:
+        - name: slotId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SlotStatusPatch'
+            example:
+              status: BLOCKED
+              reason: Water leak near slot; maintenance work until 14:00.
+      responses:
+        '200':
+          description: Updated slot status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SlotStatusResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Slot occupied (`SLOT_OCCUPIED`) or invalid transition (`INVALID_SLOT_TRANSITION`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+  /admin/gates/{gateCode}/commands:
+    post:
+      tags: [Administration]
+      operationId: sendGateCommand
+      summary: Queue a manual gate command (retry, open, close)
+      description: |
+        Attendant/manager only; reason required. The command is appended to the outbox with a deterministic `commandId`
+        and retried by the gate consumer until the device acknowledges. Every attempt and acknowledgement is recorded in
+        `gate_events`; manual actions are audited.
+      parameters:
+        - name: gateCode
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GateCommandRequest'
+            example:
+              action: OPEN
+              reason: Barrier did not respond to automatic open; vehicle verified on loop detector.
+              ticketCode: TKT7F3K9Q2M4XZ
+      responses:
+        '202':
+          description: Command queued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GateCommandResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Gate device offline (`GATE_OFFLINE`) or ticket state does not allow the command.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+  /admin/gates/{gateCode}/events:
+    get:
+      tags: [Administration]
+      operationId: listGateEvents
+      summary: List recent gate events for exception handling
+      parameters:
+        - name: gateCode
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Gate events, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GateEventList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /admin/reports/revenue:
+    get:
+      tags: [Administration]
+      operationId: getRevenueReport
+      summary: Revenue, tax and payment-method report
+      parameters:
+        - $ref: '#/components/parameters/FromDate'
+        - $ref: '#/components/parameters/ToDate'
+        - name: groupBy
+          in: query
+          schema:
+            type: string
+            enum: [day, lot, method, slotType]
+            default: day
+        - name: format
+          in: query
+          schema:
+            type: string
+            enum: [json, csv]
+            default: json
+      responses:
+        '200':
+          description: Revenue report for the requested range (read replica).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevenueReport'
+            text/csv:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+  /admin/reports/occupancy:
+    get:
+      tags: [Administration]
+      operationId: getOccupancyReport
+      summary: Zone utilisation and peak occupancy report
+      parameters:
+        - $ref: '#/components/parameters/FromDate'
+        - $ref: '#/components/parameters/ToDate'
+        - name: format
+          in: query
+          schema:
+            type: string
+            enum: [json, csv]
+            default: json
+      responses:
+        '200':
+          description: Occupancy report for the requested range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OccupancyReport'
+            text/csv:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: OIDC/OAuth 2.0 access token (15 min). Roles/scopes and lot scope (`lotIds`) are enforced per operation.
+    webhookSignature:
+      type: apiKey
+      in: header
+      name: X-PSP-Signature
+      description: HMAC-SHA256 signature over `${X-PSP-Timestamp}.${rawBody}`; tolerance −5 min/+60 s.
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-generated key (16–128 chars `[A-Za-z0-9_-]`), unique per subject, method and route template. Retries must reuse it.
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 128
+        pattern: '^[A-Za-z0-9_-]+$'
+    IdempotencyKeyOptional:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Optional idempotency key for safe retries.
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 128
+        pattern: '^[A-Za-z0-9_-]+$'
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: Optional client-supplied correlation ID (UUID); echoed in the response and `traceId`.
+      schema:
+        type: string
+        format: uuid
+    TicketCode:
+      name: ticketCode
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^TKT[0-9A-Z]{10,16}$'
+      example: TKT7F3K9Q2M4XZ
+    PaymentId:
+      name: paymentId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ReservationId:
+      name: reservationId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    TariffId:
+      name: tariffId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      schema:
+        type: string
+      description: Opaque pagination cursor from `pageInfo.nextCursor`.
+    FromDate:
+      name: from
+      in: query
+      required: true
+      schema:
+        type: string
+        format: date
+      example: '2026-12-01'
+    ToDate:
+      name: to
+      in: query
+      required: true
+      schema:
+        type: string
+        format: date
+      example: '2026-12-20'
+  headers:
+    XRequestId:
+      description: Correlation ID echoed from the request or generated by the API.
+      schema:
+        type: string
+        format: uuid
+    IdempotentReplayed:
+      description: Present and `true` when the response is a stored replay of an earlier request with the same key.
+      schema:
+        type: boolean
+        default: false
+    RetryAfter:
+      description: Seconds to wait before retrying.
+      schema:
+        type: integer
+        minimum: 0
+  responses:
+    BadRequest:
+      description: Malformed JSON or missing required header (`INVALID_JSON`, `IDEMPOTENCY_KEY_REQUIRED`, `VALIDATION_ERROR`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthorized:
+      description: Missing, expired, or invalid credentials (`UNAUTHORIZED`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: Authenticated but not permitted for this role, scope, lot, or resource (`FORBIDDEN`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Resource not found (`TICKET_NOT_FOUND`, `PAYMENT_NOT_FOUND`, `RESERVATION_NOT_FOUND`, `TARIFF_NOT_FOUND`, `GATE_NOT_FOUND`, `SLOT_NOT_FOUND`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+    ValidationProblem:
+      description: Validation or semantic error (`VALIDATION_ERROR`, `IDEMPOTENCY_MISMATCH`, `RESERVATION_INVALID`, `PLATE_MISMATCH`, `TARIFF_INVALID`, `INVALID_TIME_RANGE`, `INVALID_QUOTE_TIME`, `REASON_REQUIRED`, etc.).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ValidationProblem'
+    TooManyRequests:
+      description: Rate limit exceeded (`RATE_LIMITED`); `Retry-After` gives the wait in seconds.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    InternalError:
+      description: Unexpected server error (`INTERNAL_ERROR`); idempotent requests may be retried with the same key.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ServiceUnavailable:
+      description: Dependency unavailable or overloaded (`SERVICE_UNAVAILABLE`, `TARIFF_NOT_CONFIGURED`); retry after `Retry-After`.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  examples:
+    NoVacancyProblem:
+      summary: No compatible slot available
+      value:
+        type: https://errors.smartparking.example/no-vacancy
+        title: No compatible slot available
+        status: 409
+        code: NO_VACANCY
+        detail: No AVAILABLE slot of type CAR or EV in lot LOTS-01 could be locked after 3 attempts.
+        instance: /v1/entries
+        traceId: 6b1e2d3c-4a5f-4e7d-8c9b-0a1b2c3d4e5f
+        meta: { lotId: 01932f00-aaaa-7bbb-8ccc-ddddeeeeffff, requestedTypes: [EV, CAR] }
+    PaymentRequiredProblem:
+      summary: Unpaid session
+      value:
+        type: https://errors.smartparking.example/payment-required
+        title: Payment required before exit
+        status: 409
+        code: PAYMENT_REQUIRED
+        detail: The session is ACTIVE and has no captured payment. Pay the current quote before requesting exit.
+        instance: /v1/exits
+        traceId: c2d3e4f5-a6b7-4c8d-9e0f-1a2b3c4d5e6f
+        meta:
+          ticketCode: TKT7F3K9Q2M4XZ
+          quote:
+            totalMinor: 9440
+            currency: INR
+            taxMinor: 1440
+            taxableMinor: 8000
+            quoteHash: c4f1e8d2a7b90e3f5d6c7b8a9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f
+    TicketPaid:
+      summary: Ticket after successful payment, before exit confirmation
+      value:
+        sessionId: 01933b7e-6a2f-7c3d-9b41-5f0e2d8c7a10
+        ticketCode: TKT7F3K9Q2M4XZ
+        status: PAYMENT_PENDING
+        vehicle: { plateNumber: KA01AB1234, vehicleType: CAR, powerType: EV }
+        slot: { slotId: 01933b7d-0c11-7a02-8e13-4b5c6d7e8f90, slotCode: EV-01-07, slotType: EV, floor: Level 1, zoneCode: EV-A }
+        entryGateCode: ENTRY-1
+        exitGateCode: null
+        entryAt: '2026-12-20T04:30:00Z'
+        exitAt: '2026-12-20T05:41:07Z'
+        lostTicket: false
+        tariff: { tariffId: 01932f10-1111-7aaa-8bbb-ccccddddeeee, name: STD-2026, taxRateBps: 1800 }
+        amountMinor: 9440
+        currency: INR
+        payment:
+          paymentId: 01933b80-3d4e-7f50-8a61-9b0c1d2e3f40
+          status: CAPTURED
+          method: UPI
+          amountMinor: 9440
+          capturedAt: '2026-12-20T05:41:07Z'
+          receiptNumber: RCPT/2026-27/000123
+        links:
+          quote: /v1/tickets/TKT7F3K9Q2M4XZ/quote
+          receipt: /v1/payments/01933b80-3d4e-7f50-8a61-9b0c1d2e3f40/receipt
+    QuoteCar70:
+      summary: Car, 70 minutes, STD-2026
+      value:
+        sessionId: 01933b7e-6a2f-7c3d-9b41-5f0e2d8c7a10
+        ticketCode: TKT7F3K9Q2M4XZ
+        computedAt: '2026-12-20T05:40:00Z'
+        entryAt: '2026-12-20T04:30:00Z'
+        exitAt: '2026-12-20T05:40:00Z'
+        durationSeconds: 4200
+        graceApplied: false
+        lostTicket: false
+        currency: INR
+        taxRateBps: 1800
+        lines:
+          - kind: TIME_BLOCK
+            day: '2026-12-20'
+            label: CAR · WEEKEND · 10:00–11:10 · 60-min blocks × 2 @ ₹40.00
+            quantity: 2
+            unitMinor: 4000
+            amountMinor: 8000
+        days:
+          - { localDate: '2026-12-20', timeMinor: 8000, surchargeMinor: 0, capApplied: false, dayTaxableMinor: 8000 }
+        subtotalMinor: 8000
+        minimumAdjustmentMinor: 0
+        taxableMinor: 8000
+        taxMinor: 1440
+        totalMinor: 9440
+        quoteHash: c4f1e8d2a7b90e3f5d6c7b8a9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f
+    PaymentCaptured:
+      summary: Synchronous capture
+      value:
+        paymentId: 01933b80-3d4e-7f50-8a61-9b0c1d2e3f40
+        status: CAPTURED
+        amountMinor: 9440
+        currency: INR
+        method: UPI
+        pspReferenceMasked: '••••4821'
+        capturedAt: '2026-12-20T05:41:07Z'
+        receiptNumber: RCPT/2026-27/000123
+        receipt:
+          receiptNumber: RCPT/2026-27/000123
+          taxableMinor: 8000
+          taxMinor: 1440
+          totalMinor: 9440
+          issuedAt: '2026-12-20T05:41:07Z'
+          pdfUrl: /v1/payments/01933b80-3d4e-7f50-8a61-9b0c1d2e3f40/receipt?format=pdf
+        session:
+          ticketCode: TKT7F3K9Q2M4XZ
+          status: PAYMENT_PENDING
+          exitAt: '2026-12-20T05:41:07Z'
+    ExitClosed:
+      summary: Exit confirmed
+      value:
+        ticketCode: TKT7F3K9Q2M4XZ
+        sessionId: 01933b7e-6a2f-7c3d-9b41-5f0e2d8c7a10
+        status: CLOSED
+        exitAt: '2026-12-20T05:41:07Z'
+        closedAt: '2026-12-20T05:44:20Z'
+        exitGateCode: EXIT-2
+        slot: { slotId: 01933b7d-0c11-7a02-8e13-4b5c6d7e8f90, slotCode: EV-01-07, status: AVAILABLE }
+        payment: { paymentId: 01933b80-3d4e-7f50-8a61-9b0c1d2e3f40, status: CAPTURED, method: UPI, amountMinor: 9440 }
+        receiptNumber: RCPT/2026-27/000123
+    ReservationCreated:
+      summary: Reservation created
+      value:
+        reservationId: 01933c10-7a8b-7c9d-8e0f-1a2b3c4d5e6f
+        reservationCode: RSV-7K3M9Q2X4T6Z
+        status: HELD
+        vehicle: { plateNumber: KA01AB1234, vehicleType: CAR, powerType: ELECTRIC }
+        slot: { slotId: 01933b7d-0c11-7a02-8e13-4b5c6d7e8f90, slotCode: EV-01-07, slotType: EV, floor: Level 1, zoneCode: EV-A }
+        startsAt: '2026-12-21T04:00:00Z'
+        expiresAt: '2026-12-21T04:15:00Z'
+        holdMinutes: 15
+        createdAt: '2026-12-20T18:02:11Z'
+    Occupancy:
+      summary: Occupancy response
+      value:
+        lotId: 01932f00-aaaa-7bbb-8ccc-ddddeeeeffff
+        generatedAt: '2026-12-20T05:45:00Z'
+        projectionLagSeconds: 1.2
+        totals: { total: 240, available: 61, occupied: 171, blocked: 5, outOfService: 3, occupancyPct: 71.3 }
+        byFloor:
+          - { floorId: 01932f01-bbbb-7ccc-8ddd-eeeeffff0000, level: 0, name: Ground, available: 12, occupied: 60, blocked: 2, outOfService: 0, occupancyPct: 83.3 }
+        byZone:
+          - { zoneId: 01932f02-cccc-7ddd-8eee-ffff00001111, floorLevel: 1, code: EV-A, purpose: EV_CHARGING, available: 4, occupied: 26, blocked: 0, outOfService: 0, occupancyPct: 86.7 }
+        bySlotType:
+          - { slotType: CAR, available: 30, occupied: 110, blocked: 4, outOfService: 1 }
+          - { slotType: EV, available: 21, occupied: 39, blocked: 1, outOfService: 2 }
+          - { slotType: MOTORCYCLE, available: 8, occupied: 16, blocked: 0, outOfService: 0 }
+          - { slotType: LARGE, available: 2, occupied: 6, blocked: 0, outOfService: 0 }
+  schemas:
+    SlotType:
+      type: string
+      enum: [CAR, EV, MOTORCYCLE, LARGE]
+    SlotStatus:
+      type: string
+      enum: [AVAILABLE, OCCUPIED, BLOCKED, OUT_OF_SERVICE]
+    VehicleType:
+      type: string
+      enum: [CAR, MOTORCYCLE, LARGE]
+    PowerType:
+      type: string
+      enum: [ICE, ELECTRIC]
+    SessionStatus:
+      type: string
+      enum: [ACTIVE, PAYMENT_PENDING, CLOSED, EXCEPTION]
+    ReservationStatus:
+      type: string
+      enum: [HELD, CONFIRMED, EXPIRED, CANCELLED, FULFILLED]
+    TariffStatus:
+      type: string
+      enum: [DRAFT, ACTIVE, RETIRED]
+    DayType:
+      type: string
+      enum: [WEEKDAY, WEEKEND, HOLIDAY, ALL]
+    PaymentMethod:
+      type: string
+      enum: [CARD, UPI, NETBANKING, CASH]
+    PaymentStatus:
+      type: string
+      enum: [PENDING, CAPTURED, FAILED, REFUNDED]
+    Currency:
+      type: string
+      pattern: '^[A-Z]{3}$'
+      example: INR
+    Money:
+      type: integer
+      format: int64
+      minimum: 0
+      description: Amount in integer minor units (paise for INR).
+    Timestamp:
+      type: string
+      format: date-time
+      description: ISO 8601 UTC timestamp.
+    Links:
+      type: object
+      additionalProperties:
+        type: string
+    Problem:
+      type: object
+      required: [type, title, status, code, detail]
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        code:
+          type: string
+          description: Stable machine-readable error code (Appendix B).
+        detail:
+          type: string
+        instance:
+          type: string
+        traceId:
+          type: string
+        meta:
+          type: object
+          additionalProperties: true
+    ValidationProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            errors:
+              type: array
+              items:
+                type: object
+                required: [pointer, code, message]
+                properties:
+                  pointer:
+                    type: string
+                    description: JSON Pointer to the offending field (or path/query location).
+                  code:
+                    type: string
+                  message:
+                    type: string
+    VehicleSummary:
+      type: object
+      required: [plateNumber, vehicleType, powerType]
+      properties:
+        plateNumber:
+          type: string
+          description: Normalised plate (uppercase, separators removed).
+        vehicleType:
+          $ref: '#/components/schemas/VehicleType'
+        powerType:
+          $ref: '#/components/schemas/PowerType'
+    SlotSummary:
+      type: object
+      required: [slotId, slotCode, slotType]
+      properties:
+        slotId:
+          type: string
+          format: uuid
+        slotCode:
+          type: string
+        slotType:
+          $ref: '#/components/schemas/SlotType'
+        floor:
+          type: string
+        zoneCode:
+          type: string
+    TariffRef:
+      type: object
+      required: [tariffId, name]
+      properties:
+        tariffId:
+          type: string
+          format: uuid
+        name:
+          type: string
+        taxRateBps:
+          type: integer
+          minimum: 0
+          maximum: 10000
+    EntryRequest:
+      type: object
+      additionalProperties: false
+      required: [plateNumber, gateCode]
+      properties:
+        plateNumber:
+          type: string
+          minLength: 4
+          maxLength: 20
+        gateCode:
+          type: string
+          minLength: 1
+          maxLength: 32
+        vehicleType:
+          $ref: '#/components/schemas/VehicleType'
+          default: CAR
+        powerType:
+          $ref: '#/components/schemas/PowerType'
+          default: ICE
+        reservationCode:
+          type: [string, 'null']
+          maxLength: 64
+    EntryResponse:
+      type: object
+      required: [sessionId, ticketCode, status, vehicle, slot, entryGateCode, entryAt, tariff, currency]
+      properties:
+        sessionId:
+          type: string
+          format: uuid
+        ticketCode:
+          type: string
+        status:
+          $ref: '#/components/schemas/SessionStatus'
+        vehicle:
+          $ref: '#/components/schemas/VehicleSummary'
+        slot:
+          $ref: '#/components/schemas/SlotSummary'
+        entryGateCode:
+          type: string
+        entryAt:
+          $ref: '#/components/schemas/Timestamp'
+        tariff:
+          $ref: '#/components/schemas/TariffRef'
+        currency:
+          $ref: '#/components/schemas/Currency'
+        links:
+          $ref: '#/components/schemas/Links'
+    PaymentSummary:
+      type: object
+      required: [paymentId, status, method, amountMinor]
+      properties:
+        paymentId:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/PaymentStatus'
+        method:
+          $ref: '#/components/schemas/PaymentMethod'
+        amountMinor:
+          $ref: '#/components/schemas/Money'
+        capturedAt:
+          $ref: '#/components/schemas/Timestamp'
+        receiptNumber:
+          type: string
+    Ticket:
+      type: object
+      required: [sessionId, ticketCode, status, vehicle, slot, entryAt, lostTicket, tariff, currency]
+      properties:
+        sessionId:
+          type: string
+          format: uuid
+        ticketCode:
+          type: string
+        status:
+          $ref: '#/components/schemas/SessionStatus'
+        vehicle:
+          $ref: '#/components/schemas/VehicleSummary'
+        slot:
+          $ref: '#/components/schemas/SlotSummary'
+        entryGateCode:
+          type: string
+        exitGateCode:
+          type: [string, 'null']
+        entryAt:
+          $ref: '#/components/schemas/Timestamp'
+        exitAt:
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        sessionClosedAt:
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        lostTicket:
+          type: boolean
+        tariff:
+          $ref: '#/components/schemas/TariffRef'
+        amountMinor:
+          oneOf:
+            - $ref: '#/components/schemas/Money'
+            - type: 'null'
+        currency:
+          $ref: '#/components/schemas/Currency'
+        payment:
+          oneOf:
+            - $ref: '#/components/schemas/PaymentSummary'
+            - type: 'null'
+        links:
+          $ref: '#/components/schemas/Links'
+    FeeLineKind:
+      type: string
+      enum: [TIME_BLOCK, DAILY_CAP_ADJUSTMENT, SURCHARGE, LOST_TICKET_FEE, LOST_TICKET_PENALTY, MINIMUM_CHARGE_ADJUSTMENT]
+    FeeLine:
+      type: object
+      required: [kind, label, quantity, unitMinor, amountMinor]
+      properties:
+        kind:
+          $ref: '#/components/schemas/FeeLineKind'
+        day:
+          type: string
+          format: date
+          description: Local date (lot timezone) for day-scoped lines; omitted for lost-ticket lines.
+        label:
+          type: string
+        quantity:
+          type: integer
+          minimum: 0
+        unitMinor:
+          type: integer
+          format: int64
+          description: Unit price in minor units; may be negative for adjustment lines only when paired with amountMinor.
+        amountMinor:
+          type: integer
+          format: int64
+          description: Signed line contribution to taxable value (negative for cap adjustments).
+    DayBreakdown:
+      type: object
+      required: [localDate, timeMinor, surchargeMinor, capApplied, dayTaxableMinor]
+      properties:
+        localDate:
+          type: string
+          format: date
+        timeMinor:
+          $ref: '#/components/schemas/Money'
+        surchargeMinor:
+          $ref: '#/components/schemas/Money'
+        capApplied:
+          type: boolean
+        dayTaxableMinor:
+          $ref: '#/components/schemas/Money'
+    FeeQuote:
+      type: object
+      required: [sessionId, ticketCode, computedAt, entryAt, exitAt, durationSeconds, graceApplied, lostTicket, currency, taxRateBps, lines, days, subtotalMinor, minimumAdjustmentMinor, taxableMinor, taxMinor, totalMinor, quoteHash]
+      properties:
+        sessionId:
+          type: string
+          format: uuid
+        ticketCode:
+          type: string
+        computedAt:
+          $ref: '#/components/schemas/Timestamp'
+        entryAt:
+          $ref: '#/components/schemas/Timestamp'
+        exitAt:
+          $ref: '#/components/schemas/Timestamp'
+        durationSeconds:
+          type: integer
+          format: int64
+          minimum: 0
+        graceApplied:
+          type: boolean
+        lostTicket:
+          type: boolean
+        currency:
+          $ref: '#/components/schemas/Currency'
+        taxRateBps:
+          type: integer
+          minimum: 0
+          maximum: 10000
+        lines:
+          type: array
+          items:
+            $ref: '#/components/schemas/FeeLine'
+        days:
+          type: array
+          items:
+            $ref: '#/components/schemas/DayBreakdown'
+        subtotalMinor:
+          $ref: '#/components/schemas/Money'
+        minimumAdjustmentMinor:
+          $ref: '#/components/schemas/Money'
+        taxableMinor:
+          $ref: '#/components/schemas/Money'
+        taxMinor:
+          $ref: '#/components/schemas/Money'
+        totalMinor:
+          $ref: '#/components/schemas/Money'
+        quoteHash:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: SHA-256 over priced outcome fields (see Section 10.8).
+    LostTicketRequest:
+      type: object
+      additionalProperties: false
+      required: [plateNumber, reason]
+      properties:
+        plateNumber:
+          type: string
+        reason:
+          type: string
+          minLength: 10
+          maxLength: 500
+    LostTicketQuote:
+      type: object
+      required: [ticketCode, lostTicket, currency, taxRateBps, lines, days, subtotalMinor, minimumAdjustmentMinor, taxableMinor, taxMinor, totalMinor, quoteHash, replacementTicket]
+      properties:
+        ticketCode:
+          type: string
+        lostTicket:
+          type: boolean
+          const: true
+        currency:
+          $ref: '#/components/schemas/Currency'
+        taxRateBps:
+          type: integer
+        lines:
+          type: array
+          items:
+            $ref: '#/components/schemas/FeeLine'
+        days:
+          type: array
+          items:
+            $ref: '#/components/schemas/DayBreakdown'
+        subtotalMinor:
+          $ref: '#/components/schemas/Money'
+        minimumAdjustmentMinor:
+          $ref: '#/components/schemas/Money'
+        taxableMinor:
+          $ref: '#/components/schemas/Money'
+        taxMinor:
+          $ref: '#/components/schemas/Money'
+        totalMinor:
+          $ref: '#/components/schemas/Money'
+        quoteHash:
+          type: string
+        replacementTicket:
+          type: object
+          required: [ticketCode, watermark, printUrl]
+          properties:
+            ticketCode:
+              type: string
+            watermark:
+              type: string
+              const: REPLACEMENT
+            printUrl:
+              type: string
+    PaymentRequest:
+      type: object
+      additionalProperties: false
+      required: [ticketCode, method, currency, amountMinor]
+      properties:
+        ticketCode:
+          type: string
+        method:
+          $ref: '#/components/schemas/PaymentMethod'
+        currency:
+          $ref: '#/components/schemas/Currency'
+        amountMinor:
+          type: integer
+          format: int64
+          minimum: 1
+        quoteHash:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Optional but recommended; required to detect stale quotes when amount alone is unchanged.
+    ReceiptSummary:
+      type: object
+      required: [receiptNumber, taxableMinor, taxMinor, totalMinor, issuedAt]
+      properties:
+        receiptNumber:
+          type: string
+        taxableMinor:
+          $ref: '#/components/schemas/Money'
+        taxMinor:
+          $ref: '#/components/schemas/Money'
+        totalMinor:
+          $ref: '#/components/schemas/Money'
+        issuedAt:
+          $ref: '#/components/schemas/Timestamp'
+        pdfUrl:
+          type: string
+    PaymentSessionState:
+      type: object
+      required: [ticketCode, status]
+      properties:
+        ticketCode:
+          type: string
+        status:
+          $ref: '#/components/schemas/SessionStatus'
+        exitAt:
+          $ref: '#/components/schemas/Timestamp'
+    PaymentResponse:
+      type: object
+      required: [paymentId, status, amountMinor, currency, method, session]
+      properties:
+        paymentId:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/PaymentStatus'
+        amountMinor:
+          $ref: '#/components/schemas/Money'
+        currency:
+          $ref: '#/components/schemas/Currency'
+        method:
+          $ref: '#/components/schemas/PaymentMethod'
+        pspReferenceMasked:
+          type: string
+          description: Masked PSP reference (last 4 visible); never full card data.
+        capturedAt:
+          $ref: '#/components/schemas/Timestamp'
+        receiptNumber:
+          type: string
+        receipt:
+          $ref: '#/components/schemas/ReceiptSummary'
+        session:
+          $ref: '#/components/schemas/PaymentSessionState'
+        links:
+          $ref: '#/components/schemas/Links'
+    Receipt:
+      type: object
+      required: [receiptNumber, paymentId, ticketCode, issuedAt, currency, taxableMinor, taxMinor, cgstMinor, sgstMinor, totalMinor, taxRateBps, method, lines]
+      properties:
+        receiptNumber:
+          type: string
+        paymentId:
+          type: string
+          format: uuid
+        ticketCode:
+          type: string
+        issuedAt:
+          $ref: '#/components/schemas/Timestamp'
+        currency:
+          $ref: '#/components/schemas/Currency'
+        taxableMinor:
+          $ref: '#/components/schemas/Money'
+        taxMinor:
+          $ref: '#/components/schemas/Money'
+        cgstMinor:
+          $ref: '#/components/schemas/Money'
+        sgstMinor:
+          $ref: '#/components/schemas/Money'
+        totalMinor:
+          $ref: '#/components/schemas/Money'
+        taxRateBps:
+          type: integer
+        method:
+          $ref: '#/components/schemas/PaymentMethod'
+        pspReferenceMasked:
+          type: string
+        seller:
+          type: object
+          properties:
+            legalName:
+              type: string
+            gstin:
+              type: string
+            address:
+              type: string
+        lines:
+          type: array
+          items:
+            $ref: '#/components/schemas/FeeLine'
+    ExitRequest:
+      type: object
+      additionalProperties: false
+      required: [ticketCode, exitGateCode]
+      properties:
+        ticketCode:
+          type: string
+        exitGateCode:
+          type: string
+    ExitResponse:
+      type: object
+      required: [ticketCode, sessionId, status, exitAt, closedAt, exitGateCode, slot, payment, receiptNumber]
+      properties:
+        ticketCode:
+          type: string
+        sessionId:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/SessionStatus'
+        exitAt:
+          $ref: '#/components/schemas/Timestamp'
+        closedAt:
+          $ref: '#/components/schemas/Timestamp'
+        exitGateCode:
+          type: string
+        slot:
+          type: object
+          required: [slotId, slotCode, status]
+          properties:
+            slotId:
+              type: string
+              format: uuid
+            slotCode:
+              type: string
+            status:
+              $ref: '#/components/schemas/SlotStatus'
+        payment:
+          $ref: '#/components/schemas/PaymentSummary'
+        receiptNumber:
+          type: string
+    PaymentWebhookEvent:
+      type: object
+      required: [id, type, createdAt, data]
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          enum: [payment.captured, payment.failed]
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+        data:
+          type: object
+          required: [paymentId, status]
+          properties:
+            paymentId:
+              type: string
+              format: uuid
+            pspReference:
+              type: string
+            amountMinor:
+              $ref: '#/components/schemas/Money'
+            currency:
+              $ref: '#/components/schemas/Currency'
+            method:
+              $ref: '#/components/schemas/PaymentMethod'
+            status:
+              type: string
+              enum: [CAPTURED, FAILED]
+            failureReason:
+              type: string
+    WebhookAck:
+      type: object
+      required: [received, eventId]
+      properties:
+        received:
+          type: boolean
+        eventId:
+          type: string
+        outcome:
+          type: string
+          enum: [CAPTURED, FAILED, DUPLICATE, IGNORED]
+    ReservationRequest:
+      type: object
+      additionalProperties: false
+      required: [plateNumber, slotType, startsAt]
+      properties:
+        plateNumber:
+          type: string
+        slotType:
+          $ref: '#/components/schemas/SlotType'
+        slotId:
+          type: [string, 'null']
+          format: uuid
+        startsAt:
+          $ref: '#/components/schemas/Timestamp'
+        holdMinutes:
+          type: integer
+          minimum: 5
+          maximum: 120
+          default: 15
+          description: Used to compute `expiresAt = startsAt + holdMinutes` when `expiresAt` is not supplied.
+        expiresAt:
+          $ref: '#/components/schemas/Timestamp'
+    Reservation:
+      type: object
+      required: [reservationId, reservationCode, status, vehicle, slot, startsAt, expiresAt, holdMinutes, createdAt]
+      properties:
+        reservationId:
+          type: string
+          format: uuid
+        reservationCode:
+          type: string
+        status:
+          $ref: '#/components/schemas/ReservationStatus'
+        vehicle:
+          $ref: '#/components/schemas/VehicleSummary'
+        slot:
+          $ref: '#/components/schemas/SlotSummary'
+        startsAt:
+          $ref: '#/components/schemas/Timestamp'
+        expiresAt:
+          $ref: '#/components/schemas/Timestamp'
+        holdMinutes:
+          type: integer
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+    OccupancyCounts:
+      type: object
+      required: [available, occupied, blocked, outOfService]
+      properties:
+        available:
+          type: integer
+          minimum: 0
+        occupied:
+          type: integer
+          minimum: 0
+        blocked:
+          type: integer
+          minimum: 0
+        outOfService:
+          type: integer
+          minimum: 0
+    OccupancyTotals:
+      allOf:
+        - $ref: '#/components/schemas/OccupancyCounts'
+        - type: object
+          required: [total, occupancyPct]
+          properties:
+            total:
+              type: integer
+              minimum: 0
+            occupancyPct:
+              type: number
+              minimum: 0
+              maximum: 100
+    OccupancyFloor:
+      allOf:
+        - $ref: '#/components/schemas/OccupancyCounts'
+        - type: object
+          required: [floorId, level, name, occupancyPct]
+          properties:
+            floorId:
+              type: string
+              format: uuid
+            level:
+              type: integer
+            name:
+              type: string
+            occupancyPct:
+              type: number
+    OccupancyZone:
+      allOf:
+        - $ref: '#/components/schemas/OccupancyCounts'
+        - type: object
+          required: [zoneId, floorLevel, code, purpose, occupancyPct]
+          properties:
+            zoneId:
+              type: string
+              format: uuid
+            floorLevel:
+              type: integer
+            code:
+              type: string
+            purpose:
+              type: string
+            occupancyPct:
+              type: number
+    OccupancyByType:
+      allOf:
+        - $ref: '#/components/schemas/OccupancyCounts'
+        - type: object
+          required: [slotType]
+          properties:
+            slotType:
+              $ref: '#/components/schemas/SlotType'
+    OccupancyResponse:
+      type: object
+      required: [lotId, generatedAt, projectionLagSeconds, totals, byFloor, byZone, bySlotType]
+      properties:
+        lotId:
+          type: string
+          format: uuid
+        generatedAt:
+          $ref: '#/components/schemas/Timestamp'
+        projectionLagSeconds:
+          type: number
+          minimum: 0
+        totals:
+          $ref: '#/components/schemas/OccupancyTotals'
+        byFloor:
+          type: array
+          items:
+            $ref: '#/components/schemas/OccupancyFloor'
+        byZone:
+          type: array
+          items:
+            $ref: '#/components/schemas/OccupancyZone'
+        bySlotType:
+          type: array
+          items:
+            $ref: '#/components/schemas/OccupancyByType'
+    TariffRuleInput:
+      type: object
+      additionalProperties: false
+      required: [slotType, dayType, startMinute, endMinute, blockMinutes, pricePerBlockMinor, dailyCapMinor, surchargeMinor]
+      properties:
+        slotType:
+          $ref: '#/components/schemas/SlotType'
+        dayType:
+          $ref: '#/components/schemas/DayType'
+        startMinute:
+          type: integer
+          minimum: 0
+          maximum: 1439
+        endMinute:
+          type: integer
+          minimum: 1
+          maximum: 1440
+        blockMinutes:
+          type: integer
+          minimum: 5
+          maximum: 1440
+        pricePerBlockMinor:
+          type: integer
+          format: int64
+          minimum: 1
+        dailyCapMinor:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Daily time-charge cap for this slot type; 0 means uncapped. Must match across rules of the same slot type.
+        surchargeMinor:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Flat per-day surcharge added after the cap. Must match across rules of the same slot type.
+    TariffRule:
+      allOf:
+        - $ref: '#/components/schemas/TariffRuleInput'
+        - type: object
+          required: [ruleId]
+          properties:
+            ruleId:
+              type: string
+              format: uuid
+    TariffRequest:
+      type: object
+      additionalProperties: false
+      required: [lotId, name, currency, taxRateBps, graceMinutes, minChargeMinor, rules]
+      properties:
+        lotId:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 2
+          maxLength: 80
+        currency:
+          $ref: '#/components/schemas/Currency'
+        taxRateBps:
+          type: integer
+          minimum: 0
+          maximum: 10000
+        graceMinutes:
+          type: integer
+          minimum: 0
+          maximum: 120
+        minChargeMinor:
+          type: integer
+          format: int64
+          minimum: 0
+        rules:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/TariffRuleInput'
+    Tariff:
+      type: object
+      required: [tariffId, lotId, name, status, currency, taxRateBps, graceMinutes, minChargeMinor, rules, createdAt]
+      properties:
+        tariffId:
+          type: string
+          format: uuid
+        lotId:
+          type: string
+          format: uuid
+        name:
+          type: string
+        status:
+          $ref: '#/components/schemas/TariffStatus'
+        currency:
+          $ref: '#/components/schemas/Currency'
+        taxRateBps:
+          type: integer
+        graceMinutes:
+          type: integer
+        minChargeMinor:
+          $ref: '#/components/schemas/Money'
+        effectiveFrom:
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        effectiveTo:
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/TariffRule'
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+    TariffList:
+      type: object
+      required: [data, pageInfo]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Tariff'
+        pageInfo:
+          $ref: '#/components/schemas/PageInfo'
+    PageInfo:
+      type: object
+      required: [hasMore]
+      properties:
+        nextCursor:
+          type: [string, 'null']
+        hasMore:
+          type: boolean
+    SlotStatusPatch:
+      type: object
+      additionalProperties: false
+      required: [status, reason]
+      properties:
+        status:
+          type: string
+          enum: [AVAILABLE, BLOCKED, OUT_OF_SERVICE]
+        reason:
+          type: string
+          minLength: 5
+          maxLength: 500
+    SlotStatusResponse:
+      type: object
+      required: [slotId, slotCode, status, version, updatedAt, updatedBy]
+      properties:
+        slotId:
+          type: string
+          format: uuid
+        slotCode:
+          type: string
+        status:
+          $ref: '#/components/schemas/SlotStatus'
+        currentSessionId:
+          type: [string, 'null']
+          format: uuid
+        version:
+          type: integer
+        updatedAt:
+          $ref: '#/components/schemas/Timestamp'
+        updatedBy:
+          type: string
+    GateCommandRequest:
+      type: object
+      additionalProperties: false
+      required: [action, reason]
+      properties:
+        action:
+          type: string
+          enum: [OPEN, CLOSE, RETRY_LAST]
+        reason:
+          type: string
+          minLength: 10
+          maxLength: 500
+        ticketCode:
+          type: string
+    GateCommandResponse:
+      type: object
+      required: [commandId, gateCode, action, status, issuedAt]
+      properties:
+        commandId:
+          type: string
+          format: uuid
+        gateCode:
+          type: string
+        action:
+          type: string
+          enum: [OPEN, CLOSE, RETRY_LAST]
+        status:
+          type: string
+          enum: [QUEUED]
+        issuedAt:
+          $ref: '#/components/schemas/Timestamp'
+    GateEvent:
+      type: object
+      required: [eventId, gateCode, eventType, occurredAt]
+      properties:
+        eventId:
+          type: integer
+          format: int64
+        gateCode:
+          type: string
+        eventType:
+          type: string
+        sessionId:
+          type: [string, 'null']
+          format: uuid
+        ticketCode:
+          type: [string, 'null']
+        commandId:
+          type: [string, 'null']
+          format: uuid
+        plate:
+          type: [string, 'null']
+        payload:
+          type: object
+          additionalProperties: true
+        occurredAt:
+          $ref: '#/components/schemas/Timestamp'
+        receivedAt:
+          $ref: '#/components/schemas/Timestamp'
+    GateEventList:
+      type: object
+      required: [data, pageInfo]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/GateEvent'
+        pageInfo:
+          $ref: '#/components/schemas/PageInfo'
+    RevenueReport:
+      type: object
+      required: [from, to, groupBy, currency, rows, totals]
+      properties:
+        from:
+          type: string
+          format: date
+        to:
+          type: string
+          format: date
+        groupBy:
+          type: string
+          enum: [day, lot, method, slotType]
+        currency:
+          $ref: '#/components/schemas/Currency'
+        rows:
+          type: array
+          items:
+            type: object
+            properties:
+              key:
+                type: string
+              taxableMinor:
+                $ref: '#/components/schemas/Money'
+              taxMinor:
+                $ref: '#/components/schemas/Money'
+              totalMinor:
+                $ref: '#/components/schemas/Money'
+              paymentCount:
+                type: integer
+              refundMinor:
+                $ref: '#/components/schemas/Money'
+        totals:
+          type: object
+          properties:
+            taxableMinor:
+              $ref: '#/components/schemas/Money'
+            taxMinor:
+              $ref: '#/components/schemas/Money'
+            totalMinor:
+              $ref: '#/components/schemas/Money'
+            paymentCount:
+              type: integer
+            refundMinor:
+              $ref: '#/components/schemas/Money'
+        generatedAt:
+          $ref: '#/components/schemas/Timestamp'
+    OccupancyReport:
+      type: object
+      required: [from, to, rows, generatedAt]
+      properties:
+        from:
+          type: string
+          format: date
+        to:
+          type: string
+          format: date
+        rows:
+          type: array
+          items:
+            type: object
+            properties:
+              localDate:
+                type: string
+                format: date
+              lotId:
+                type: string
+                format: uuid
+              zoneCode:
+                type: string
+              slotType:
+                $ref: '#/components/schemas/SlotType'
+              sessionsStarted:
+                type: integer
+              peakOccupancy:
+                type: integer
+              peakOccupancyPct:
+                type: number
+              utilisationPct:
+                type: number
+        generatedAt:
+          $ref: '#/components/schemas/Timestamp'

@@ -1,0 +1,31 @@
+{
+  "name": "smart-parking-lot-system",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Low-level design and TypeScript reference implementation of a smart parking lot system",
+  "type": "module",
+  "scripts": {
+    "docs:build": "node tools/docs/build.mjs",
+    "docs:diagrams": "node tools/docs/export-diagrams.mjs"
+  },
+  "keywords": [
+    "system-design",
+    "low-level-design",
+    "parking",
+    "typescript",
+    "express",
+    "postgresql",
+    "drawio"
+  ],
+  "author": "Raju Yadav",
+  "license": "MIT",
+  "devDependencies": {
+    "highlight.js": "^11.13.0",
+    "markdown-it": "^15.1.1",
+    "markdown-it-anchor": "^10.1.0",
+    "markdown-it-container": "^4.0.0",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^6.5.438",
+    "puppeteer-core": "^26.3.0"
+  }
+}

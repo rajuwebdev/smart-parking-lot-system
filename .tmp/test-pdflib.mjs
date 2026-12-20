@@ -1,0 +1,15 @@
+import fs from 'node:fs';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+const src = fs.readFileSync('.tmp/test-outline.pdf');
+const doc = await PDFDocument.load(src);
+const font = await doc.embedFont(StandardFonts.Helvetica);
+const p = doc.getPage(0);
+p.drawText('STAMPED FOOTER', { x: 40, y: 20, size: 8, font, color: rgb(0.4,0.4,0.4) });
+const out = await doc.save();
+fs.writeFileSync('.tmp/test-outline-stamped.pdf', out);
+const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+const js = await getDocument({ data: new Uint8Array(fs.readFileSync('.tmp/test-outline-stamped.pdf')), useSystemFonts: true }).promise;
+const outline = await js.getOutline();
+console.log('outline after pdf-lib:', outline ? outline.map(o => o.title + '[' + (o.items||[]).length + ']') : null, 'pages', js.numPages);
+const tc = await (await js.getPage(1)).getTextContent();
+console.log('stamp present:', tc.items.some(i => i.str.includes('STAMPED')));
